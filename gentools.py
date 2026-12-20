@@ -82,7 +82,7 @@ def _save_png(png, prefix):
     return "%s/%s" % (day, name)
 
 
-def generate(prompt, negative_prompt=None, width=832, height=1216, steps=None, cfg=None, seed=None, prefix="anima"):
+def generate(prompt, negative_prompt=None, width=832, height=1216, steps=None, cfg=None, seed=None, prefix="anima", characters=None):
     """Anima shim /generate 호출 → PNG bytes. 실패 시 (None, 오류dict)."""
     ep = anima_endpoint()
     if not ep:
@@ -95,6 +95,8 @@ def generate(prompt, negative_prompt=None, width=832, height=1216, steps=None, c
         body["steps"] = int(steps)
     if cfg is not None:
         body["cfg"] = float(cfg)
+    if characters:
+        body["characters"] = characters
     req = urllib.request.Request(ep + "/generate", data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + vc.get_llm_key()}, method="POST")
@@ -134,8 +136,20 @@ def generate_anima_image(a, base_url=None):
         except (TypeError, ValueError):
             cfg = None
     seed = _int(a, "seed", None) if a.get("seed") not in (None, "") else None
+    chars = []
+    for c in (a.get("characters") if isinstance(a.get("characters"), list) else []):
+        if isinstance(c, str) and c.strip():
+            chars.append({"prompt": c.strip()})
+        elif isinstance(c, dict) and str(c.get("prompt") or "").strip():
+            item = {"prompt": str(c.get("prompt")).strip()}
+            if c.get("position"):
+                item["position"] = str(c.get("position")).strip().lower()
+            for k in ("x", "y", "width", "height", "strength"):
+                if c.get(k) not in (None, ""):
+                    item[k] = c.get(k)
+            chars.append(item)
     t0 = time.time()
-    res, err = generate(prompt, neg, _int(a, "width", 832), _int(a, "height", 1216), steps, cfg, seed)
+    res, err = generate(prompt, neg, _int(a, "width", 832), _int(a, "height", 1216), steps, cfg, seed, characters=chars or None)
     if err:
         err.update({"ok": False, "안내": "여기서 멈추고 사용자에게 error 내용을 알리세요."})
         return err
@@ -147,6 +161,7 @@ def generate_anima_image(a, base_url=None):
     return {"ok": True, "path": "outputs/" + rel, "saved": str(OUTPUTS / rel), "bytes": len(png),
             "width": body["width"], "height": body["height"], "seed": body["seed"],
             "seconds": round(time.time() - t0, 1), "image_url": url, "markdown": md,
+            **({"characters": len(chars)} if chars else {}),
             "안내": "답변에 markdown 값을 그대로 붙이면 채팅에 그림이 보여요. 다음 캐릭터가 있으면 generate_anima_image 를 바로 다시 호출하세요."}
 
 
@@ -171,7 +186,12 @@ WEB_OPENAPI = {
             "prompt 에는 그리고 싶은 내용만 영어 Danbooru 태그로 넣으세요. 결과의 markdown(![이름](링크)) 을 답변에 그대로 붙이면 채팅에 그림이 보여요. "
             "C/UC 구분 필수: 빼고 싶은(네거티브/UC) 태그는 절대 prompt 에 넣지 말고 반드시 negative_prompt 에만 넣으세요. "
             "작가 화풍은 @작가이름 형식, 가중치는 (@작가이름:1.8~2.2) 처럼 쓰세요. "
-            "여러 캐릭터/장면이면 한 장씩 순서대로 호출하세요. ok:false 가 오면 멈추고 사용자에게 error 내용을 알리세요.", {
+            "여러 장을 그릴 때는 한 장씩 순서대로 호출하세요. "
+            "[2명 이상 한 장면 규칙 / Multi-character rule] 한 그림에 2명 이상이 나오면 서로의 머리색·눈색·옷이 섞이지 않도록 반드시 characters 를 쓰세요. "
+            "1) prompt 에는 인원수(1boy, 1girl, 2people), 화풍/작가 태그, 배경, 조명, 구도, 그리고 짧은 자연어 위치 설명('On the left, a man with black hair. On the right, a girl with silver hair.' 또는 '왼쪽에는 …, 오른쪽에는 …')만 넣으세요. 두 캐릭터의 외형 태그를 prompt 에 한꺼번에 나열하지 마세요. "
+            "2) characters 에는 캐릭터마다 그 캐릭터 한 명의 외형·의상·표정·포즈만 (Danbooru 태그 + 짧은 자연어 문장) position(left/right/center/top/bottom)과 함께 넣으세요. 서버(ComfyUI)가 각 캐릭터를 화면의 해당 영역에만 적용합니다. "
+            "1명이면 characters 없이 prompt 만 쓰면 됩니다. (For 2+ characters in one image ALWAYS use characters: keep only count/style/background/lighting and a short 'On the left ... On the right ...' sentence in prompt, and put each character's own appearance in characters with a position.) "
+            "ok:false 가 오면 멈추고 사용자에게 error 내용을 알리세요.", {
                 "prompt": _S("필수. 그리고 싶은(긍정/C) 태그만. 예: '1girl, solo, long hair, smile, upper body, (@artist name:2.0)'. 빼고 싶은 태그는 넣지 말 것"),
                 "negative_prompt": _S("선택. 네거티브(UC) 태그. 생략하면 기본 품질 네거티브 사용"),
                 "width": _I("선택. 가로 픽셀 (기본 832, 512~1536)"),
@@ -179,7 +199,12 @@ WEB_OPENAPI = {
                 "steps": _I("선택. 샘플링 스텝 (기본 30)"),
                 "cfg": {"type": "number", "description": "선택. CFG (기본 4.0, 권장 4~5)"},
                 "seed": _I("선택. 시드 (생략하면 랜덤)"),
-                "filename_prefix": _S("선택. 저장 파일 이름 앞부분 (예: 캐릭터 이름)")}, ["prompt"]),
+                "filename_prefix": _S("선택. 저장 파일 이름 앞부분 (예: 캐릭터 이름)"),
+                "characters": {"type": "array", "description": "선택. 한 그림에 2명 이상일 때 필수. 캐릭터별 설명과 위치. 각 항목에는 그 캐릭터 한 명의 특징만 넣으세요 (다른 캐릭터 특징 섞지 말 것). 예: [{\"position\": \"left\", \"prompt\": \"1boy, black hair, red eyes, black coat, a young man with black hair and red eyes wearing a black coat\"}, {\"position\": \"right\", \"prompt\": \"1girl, silver hair, blue eyes, white dress, a girl with silver hair and blue eyes in a white dress\"}]",
+                               "items": {"type": "object", "properties": {
+                                   "position": {"type": "string", "enum": ["left", "right", "center", "top", "bottom"], "description": "이 캐릭터의 화면 위치 (2명이면 보통 left / right)"},
+                                   "prompt": _S("이 캐릭터 한 명만의 외형·의상·표정·포즈 (Danbooru 태그 + 짧은 자연어 문장)")},
+                                   "required": ["prompt"]}}}, ["prompt"]),
         "/anima_status": {"get": {"operationId": "anima_status",
                                   "summary": "Anima(이미지 생성) 설치/준비 상태를 확인합니다.",
                                   "responses": {"200": {"description": "상태", "content": {"application/json": {"schema": {"type": "object"}}}}}}},

@@ -56,3 +56,10 @@ Vast.ai 웹사이트의 **Stop(중지)** 은 GPU 요금만 멈추고 **디스크
 ## 라이선스
 
 MIT (LICENSE 참고). 모델 파일은 각 Hugging Face 저장소의 라이선스를 따릅니다.
+
+## 업데이트 내역
+
+- **2026-12-20** — Anima 로 2명 이상 그릴 때 캐릭터끼리 머리색·눈색·옷이 섞이는 문제 방지
+  - `onstart_anima.sh`: Anima API 에 `characters`(캐릭터별 `prompt` + `position`: left/right/center/top/bottom)가 오면 ComfyUI 에서 캐릭터마다 `ConditioningSetAreaPercentage` + `ConditioningCombine` 으로 화면 영역을 나눠 적용합니다. `characters` 가 없으면 기존과 똑같이 동작합니다.
+  - `gentools.py`: `generate_anima_image` 에 `characters`(`[{position, prompt}]`) 파라미터를 추가하고, 2명 이상이면 `prompt` 에는 짧은 자연어 위치 설명(`On the left, ... On the right, ...`)만, 캐릭터별 외형·의상은 `characters` 에 나눠 넣도록 규칙을 넣었습니다.
+  - 기존 사용자 업데이트 방법: `git pull` 또는 새 ZIP 을 받아 기존 폴더에 덮어쓰고 로컬 앱을 재시작하면 되며, GPU 서버 쪽 변경은 다음에 GPU 를 켤 때 자동 반영됩니다.

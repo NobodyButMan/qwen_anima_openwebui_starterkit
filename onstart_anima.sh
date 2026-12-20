@@ -59,6 +59,86 @@ def comfy_ready():
     except Exception:
         return False
 
+_POS_BOX = {"left": (0.0, 0.0, 0.55, 1.0), "right": (0.45, 0.0, 0.55, 1.0), "center": (0.2, 0.0, 0.6, 1.0),
+            "top": (0.0, 0.0, 1.0, 0.55), "bottom": (0.0, 0.45, 1.0, 0.55)}
+
+def _f01(v):
+    try:
+        return max(0.0, min(1.0, float(v)))
+    except (TypeError, ValueError):
+        return None
+
+def _strips(k, vertical=False):
+    """k regions along one axis with slight overlap (2 -> 0.55 wide, offset 0.45)."""
+    if k <= 1:
+        return [(0.0, 0.0, 1.0, 1.0)]
+    size = 0.55 if k == 2 else min(1.0, 1.0 / k + 0.1)
+    out = []
+    for j in range(k):
+        s = j * (1.0 - size) / (k - 1)
+        out.append((0.0, s, 1.0, size) if vertical else (s, 0.0, size, 1.0))
+    return out
+
+def _center_of(c):
+    ctr = c.get("center")
+    if not isinstance(ctr, dict):
+        cs = c.get("centers")
+        ctr = cs[0] if isinstance(cs, list) and cs and isinstance(cs[0], dict) else None
+    if not isinstance(ctr, dict):
+        return None
+    x, y = _f01(ctr.get("x")), _f01(ctr.get("y"))
+    if x is None and y is None:
+        return None
+    return (0.5 if x is None else x, 0.5 if y is None else y)
+
+def _char_list(p):
+    raw = p.get("characters")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for c in raw:
+        if isinstance(c, str) and c.strip():
+            out.append({"prompt": c.strip()})
+        elif isinstance(c, dict) and str(c.get("prompt") or "").strip():
+            out.append(c)
+    return out
+
+def _char_regions(chars):
+    """Per-character (x, y, w, h): explicit box > position > center coordinates > order (left->right)."""
+    n = len(chars)
+    boxes, rest = [None] * n, []
+    for i, c in enumerate(chars):
+        w, h = _f01(c.get("width")), _f01(c.get("height"))
+        if w and h:
+            boxes[i] = (_f01(c.get("x")) or 0.0, _f01(c.get("y")) or 0.0, w, h)
+            continue
+        pb = _POS_BOX.get(str(c.get("position") or "").strip().lower())
+        if pb:
+            boxes[i] = pb
+            continue
+        rest.append(i)
+    if not rest:
+        return boxes
+    ctrs = {i: _center_of(chars[i]) for i in rest}
+    known = [v for v in ctrs.values() if v is not None]
+    sx = (max(v[0] for v in known) - min(v[0] for v in known)) if known else 0.0
+    sy = (max(v[1] for v in known) - min(v[1] for v in known)) if known else 0.0
+    distinct = len(known) == len(rest) and (sx >= 0.08 or sy >= 0.08)
+    if not distinct:
+        strips = _strips(n)
+        for i in rest:
+            boxes[i] = strips[i]
+    elif sy > sx + 0.02:
+        order = sorted(rest, key=lambda i: ctrs[i][1])
+        strips = _strips(len(order), vertical=True)
+        for k, i in enumerate(order):
+            boxes[i] = strips[k]
+    else:
+        for i in rest:
+            x = ctrs[i][0]
+            boxes[i] = (0.0, 0.0, 0.55, 1.0) if x < 0.4 else ((0.45, 0.0, 0.55, 1.0) if x > 0.6 else (max(0.0, min(0.4, x - 0.3)), 0.0, 0.6, 1.0))
+    return boxes
+
 def build_workflow(p):
     pos = str(p.get("prompt") or "")
     neg = str(p.get("negative_prompt") or "")
@@ -69,7 +149,7 @@ def build_workflow(p):
     seed = int(p.get("seed") if p.get("seed") is not None else random.randint(0, 2**32 - 1))
     sampler = str(p.get("sampler_name") or "er_sde")
     scheduler = str(p.get("scheduler") or "simple")
-    return {
+    wf = {
         "44": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET_NAME, "weight_dtype": "default"}},
         "45": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP_NAME, "type": "stable_diffusion", "device": "default"}},
         "15": {"class_type": "VAELoader", "inputs": {"vae_name": VAE_NAME}},
@@ -80,6 +160,22 @@ def build_workflow(p):
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["19", 0], "vae": ["15", 0]}},
         "46": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "Anima"}},
     }
+    chars = _char_list(p)
+    if chars:
+        regions = _char_regions(chars)
+        combined = ["11", 0]
+        for i, c in enumerate(chars):
+            x, y, w, h = regions[i]
+            try:
+                stg = float(c.get("strength")) if c.get("strength") not in (None, "") else 1.0
+            except (TypeError, ValueError):
+                stg = 1.0
+            wf["c%d" % i] = {"class_type": "CLIPTextEncode", "inputs": {"text": str(c.get("prompt") or ""), "clip": ["45", 0]}}
+            wf["a%d" % i] = {"class_type": "ConditioningSetAreaPercentage", "inputs": {"conditioning": ["c%d" % i, 0], "width": round(w, 4), "height": round(h, 4), "x": round(x, 4), "y": round(y, 4), "strength": stg}}
+            wf["m%d" % i] = {"class_type": "ConditioningCombine", "inputs": {"conditioning_1": combined, "conditioning_2": ["a%d" % i, 0]}}
+            combined = ["m%d" % i, 0]
+        wf["19"]["inputs"]["positive"] = combined
+    return wf
 
 def _rd(path):
     try:
