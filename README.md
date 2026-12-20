@@ -59,6 +59,11 @@ MIT (LICENSE 참고). 모델 파일은 각 Hugging Face 저장소의 라이선�
 
 ## 업데이트 내역
 
+- **2026-12-21** — Anima 2명 이상 영역 분리 500 오류(`comfy execution error`) 수정
+  - `onstart_anima.sh`: 영역 분리 방식을 `ConditioningSetAreaPercentage` 에서 마스크 방식(`SolidMask` + `FeatherMask` + `MaskComposite` + `ConditioningSetMask`, strength 0.85)으로 바꿨습니다. Anima 는 잠재 텐서가 5차원이라 기존 영역 방식이 KSampler 에서 `IndexError` 로 실패했습니다. 마스크 경계는 안쪽으로 부드럽게 흐려져 좌우가 칼로 자른 듯 갈라지지 않습니다. `characters` 가 없으면 기존과 똑같이 동작합니다.
+  - `onstart_anima.sh`: 영역 분리가 실패하면 실제 ComfyUI 오류(노드 이름·메시지)를 로그에 남기고, 기본 프롬프트 + 캐릭터별 위치 문장(`On the left: ...`)으로 한 번 더 일반 생성해서 이미지를 돌려줍니다. 응답 헤더 `X-Anima-Regional-Applied: 1`(영역 분리 성공) 또는 `X-Anima-Regional-Fallback: <오류>`(일반 생성으로 대체)로 결과를 확인할 수 있습니다.
+  - 기존 사용자 업데이트 방법: `git pull` 또는 새 ZIP 을 받아 기존 폴더에 덮어쓰고 로컬 앱을 재시작하면 되며, GPU 서버 쪽 변경은 다음에 GPU 를 켤 때 자동 반영됩니다.
+
 - **2026-12-20 (2)** — 2명 장면 가드 + 두 컷(분할 화면) 방지
   - `gentools.py`: `prompt` 에 2명 이상 인원 태그(1boy+1girl, 2girls, 2boys, 2people, multiple girls/boys, couple 등)가 있는데 `characters` 가 2개 미만이면 이미지를 만들지 않고 오류를 돌려줘서 `characters` 로 나눠 다시 호출하게 합니다.
   - `gentools.py`: 네거티브에 split screen, comic, panel, 2koma, 4koma, multiple views, border 를 자동으로 추가합니다 (긍정 프롬프트가 4koma, 2koma, comic page, manga page 를 직접 요청한 경우는 제외).

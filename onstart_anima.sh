@@ -27,7 +27,7 @@ echo "[vastllm] $(ts) tools install"
 
 # 3) Anima shim (0.0.0.0:8189 -> ComfyUI 127.0.0.1:8188)
 cat > /root/anima_shim.py <<'SHIM_PY'
-import hmac, http.client, http.server, json, os, random, threading, time, urllib.parse
+import hmac, http.client, http.server, json, os, random, sys, threading, time, urllib.parse
 
 KEY = os.environ.get("LLM_API_KEY", "")
 COMFY = ("127.0.0.1", 8188)
@@ -139,11 +139,11 @@ def _char_regions(chars):
             boxes[i] = (0.0, 0.0, 0.55, 1.0) if x < 0.4 else ((0.45, 0.0, 0.55, 1.0) if x > 0.6 else (max(0.0, min(0.4, x - 0.3)), 0.0, 0.6, 1.0))
     return boxes
 
-def build_workflow(p):
+def build_workflow(p, regional=True):
     pos = str(p.get("prompt") or "")
     neg = str(p.get("negative_prompt") or "")
-    w = (max(512, min(1536, int(p.get("width") or 832))) // 16) * 16
-    h = (max(512, min(1536, int(p.get("height") or 1216))) // 16) * 16
+    W = (max(512, min(1536, int(p.get("width") or 832))) // 16) * 16
+    H = (max(512, min(1536, int(p.get("height") or 1216))) // 16) * 16
     steps = max(4, min(50, int(p.get("steps") or 30)))
     cfg = float(p.get("cfg") if p.get("cfg") is not None else 4.0)
     seed = int(p.get("seed") if p.get("seed") is not None else random.randint(0, 2**32 - 1))
@@ -153,7 +153,7 @@ def build_workflow(p):
         "44": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET_NAME, "weight_dtype": "default"}},
         "45": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP_NAME, "type": "stable_diffusion", "device": "default"}},
         "15": {"class_type": "VAELoader", "inputs": {"vae_name": VAE_NAME}},
-        "28": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "28": {"class_type": "EmptyLatentImage", "inputs": {"width": W, "height": H, "batch_size": 1}},
         "11": {"class_type": "CLIPTextEncode", "inputs": {"text": pos, "clip": ["45", 0]}},
         "12": {"class_type": "CLIPTextEncode", "inputs": {"text": neg, "clip": ["45", 0]}},
         "19": {"class_type": "KSampler", "inputs": {"model": ["44", 0], "positive": ["11", 0], "negative": ["12", 0], "latent_image": ["28", 0], "seed": seed, "steps": steps, "cfg": cfg, "sampler_name": sampler, "scheduler": scheduler, "denoise": 1.0}},
@@ -161,21 +161,151 @@ def build_workflow(p):
         "46": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "Anima"}},
     }
     chars = _char_list(p)
-    if chars:
+    if chars and regional:
         regions = _char_regions(chars)
         combined = ["11", 0]
         for i, c in enumerate(chars):
             x, y, w, h = regions[i]
             try:
-                stg = float(c.get("strength")) if c.get("strength") not in (None, "") else 1.0
+                stg = float(c.get("strength")) if c.get("strength") not in (None, "") else REGIONAL_STRENGTH
             except (TypeError, ValueError):
-                stg = 1.0
+                stg = REGIONAL_STRENGTH
+            stg = max(0.0, min(10.0, stg))
             wf["c%d" % i] = {"class_type": "CLIPTextEncode", "inputs": {"text": str(c.get("prompt") or ""), "clip": ["45", 0]}}
-            wf["a%d" % i] = {"class_type": "ConditioningSetAreaPercentage", "inputs": {"conditioning": ["c%d" % i, 0], "width": round(w, 4), "height": round(h, 4), "x": round(x, 4), "y": round(y, 4), "strength": stg}}
-            wf["m%d" % i] = {"class_type": "ConditioningCombine", "inputs": {"conditioning_1": combined, "conditioning_2": ["a%d" % i, 0]}}
+            # Mask-based regional conditioning: Anima latents are 5D (Wan2.1 format, B,C,T,H,W), so
+            # ConditioningSetAreaPercentage crashes in KSampler (IndexError). Masks work on Anima.
+            rx, ry, rw, rh, fl, ft, fr, fb = _mask_px((x, y, w, h), W, H)
+            wf["bg%d" % i] = {"class_type": "SolidMask", "inputs": {"value": 0.0, "width": W, "height": H}}
+            wf["r%d" % i] = {"class_type": "SolidMask", "inputs": {"value": 1.0, "width": rw, "height": rh}}
+            wf["f%d" % i] = {"class_type": "FeatherMask", "inputs": {"mask": ["r%d" % i, 0], "left": fl, "top": ft, "right": fr, "bottom": fb}}
+            wf["k%d" % i] = {"class_type": "MaskComposite", "inputs": {"destination": ["bg%d" % i, 0], "source": ["f%d" % i, 0], "x": rx, "y": ry, "operation": "add"}}
+            wf["s%d" % i] = {"class_type": "ConditioningSetMask", "inputs": {"conditioning": ["c%d" % i, 0], "mask": ["k%d" % i, 0], "strength": stg, "set_cond_area": "default"}}
+            wf["m%d" % i] = {"class_type": "ConditioningCombine", "inputs": {"conditioning_1": combined, "conditioning_2": ["s%d" % i, 0]}}
             combined = ["m%d" % i, 0]
         wf["19"]["inputs"]["positive"] = combined
     return wf
+
+REGIONAL_STRENGTH = 0.85
+REGIONAL_FEATHER = 0.10  # feather width as a fraction of the canvas, only on inner (non-border) edges
+
+def _mask_px(box, W, H):
+    """Region (x, y, w, h) in 0..1 -> pixel rect (x, y, w, h) + feather (left, top, right, bottom)."""
+    x, y, w, h = box
+    x0 = max(0, min(W - 1, int(round(x * W))))
+    y0 = max(0, min(H - 1, int(round(y * H))))
+    x1 = max(x0 + 1, min(W, int(round((x + w) * W))))
+    y1 = max(y0 + 1, min(H, int(round((y + h) * H))))
+    rw, rh = x1 - x0, y1 - y0
+    fl = ft = fr = fb = 0
+    if x0 > 0:
+        fl = min(rw // 2, max(1, int(round(REGIONAL_FEATHER * W))))
+    if x1 < W:
+        fr = min(rw // 2, max(1, int(round(REGIONAL_FEATHER * W))))
+    if y0 > 0:
+        ft = min(rh // 2, max(1, int(round(REGIONAL_FEATHER * H))))
+    if y1 < H:
+        fb = min(rh // 2, max(1, int(round(REGIONAL_FEATHER * H))))
+    return x0, y0, rw, rh, fl, ft, fr, fb
+
+def _spatial_sentence(c, box):
+    x, y, w, h = box
+    cx, cy = x + w / 2.0, y + h / 2.0
+    if h < w - 0.05:
+        where = "top" if cy < 0.45 else ("bottom" if cy > 0.55 else "middle")
+    else:
+        where = "left" if cx < 0.45 else ("right" if cx > 0.55 else "center")
+    txt = str(c.get("prompt") or "").strip().rstrip(",. ")
+    return "On the %s: %s." % (where, txt) if txt else ""
+
+def fallback_request(p):
+    """Plain single-prompt request: base prompt + one spatial sentence per character."""
+    q = dict(p)
+    chars = _char_list(p)
+    base = str(p.get("prompt") or "").strip()
+    if chars:
+        regions = _char_regions(chars)
+        sents = [s for s in (_spatial_sentence(c, regions[i]) for i, c in enumerate(chars)) if s]
+        if sents and not all(s.split(": ", 1)[-1].rstrip(".") in base for s in sents):
+            base = (base.rstrip(", ") + (", " if base and not base.endswith(".") else " ") + " ".join(sents)).strip()
+    q["prompt"] = base
+    q.pop("characters", None)
+    return q
+
+def _log(msg):
+    try:
+        sys.stderr.write("[anima_shim] %s\n" % msg)
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+def _short(s, n=160):
+    s = " ".join(str(s or "").split())
+    return s[:n]
+
+def _history_error(item):
+    status = item.get("status") or {}
+    for m in status.get("messages") or []:
+        if isinstance(m, (list, tuple)) and len(m) >= 2 and m[0] == "execution_error" and isinstance(m[1], dict):
+            d = m[1]
+            return "node %s (%s): %s: %s" % (d.get("node_id"), d.get("node_type"), d.get("exception_type") or "error", _short(d.get("exception_message"), 300))
+    return "comfy execution error (no details)"
+
+def _prompt_error(st, data):
+    txt = data[:2000].decode("utf-8", "replace")
+    try:
+        j = json.loads(txt)
+        parts = []
+        err = j.get("error")
+        if isinstance(err, dict):
+            parts.append("%s: %s" % (err.get("type", ""), err.get("message", "")))
+        elif err:
+            parts.append(str(err))
+        for nid, ne in (j.get("node_errors") or {}).items():
+            for e in (ne.get("errors") or [])[:2]:
+                parts.append("node %s (%s): %s %s" % (nid, ne.get("class_type"), e.get("message", ""), _short(e.get("details"), 120)))
+        if parts:
+            return "comfy prompt rejected (%d): %s" % (st, _short("; ".join(parts), 400))
+    except Exception:
+        pass
+    return "comfy prompt failed (%d): %s" % (st, _short(txt, 200))
+
+def run_comfy(wf, timeout=180):
+    """Submit workflow, wait. Returns (png, None) or (None, (http_code, error_text))."""
+    st, data = comfy_req("POST", "/prompt", {"prompt": wf}, timeout=30)
+    if st != 200:
+        return None, (502, _prompt_error(st, data))
+    pid = json.loads(data.decode("utf-8")).get("prompt_id")
+    if not pid:
+        return None, (502, "no prompt_id from comfy")
+    t0, img_info = time.time(), None
+    while time.time() - t0 < timeout:
+        time.sleep(0.5)
+        hst, hdata = comfy_req("GET", "/history/" + pid, timeout=15)
+        if hst != 200:
+            continue
+        item = json.loads(hdata.decode("utf-8")).get(pid)
+        if not item:
+            continue
+        status = item.get("status") or {}
+        if status.get("status_str") == "error" or any(isinstance(m, (list, tuple)) and m and m[0] == "execution_error" for m in status.get("messages") or []):
+            return None, (500, _history_error(item))
+        for node_out in (item.get("outputs") or {}).values():
+            imgs = node_out.get("images") or []
+            if imgs:
+                img_info = imgs[0]
+                break
+        if img_info:
+            break
+    if not img_info:
+        return None, (504, "comfy generation timeout")
+    q = urllib.parse.urlencode({"filename": img_info["filename"], "subfolder": img_info.get("subfolder", ""), "type": img_info.get("type", "output")})
+    vst, png = comfy_req("GET", "/view?" + q, timeout=30)
+    if vst != 200 or not png:
+        return None, (502, "failed to fetch generated image")
+    return png, None
+
+def _hdr_safe(s):
+    return "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in _short(s, 180)) or "unknown"
 
 def _rd(path):
     try:
@@ -305,27 +435,29 @@ class H(http.server.BaseHTTPRequestHandler):
         with LOCK: STATS["total"] += 1; STATS["active"] += 1
         try:
             with GEN_LOCK:
-                st, data = comfy_req("POST", "/prompt", {"prompt": build_workflow(req)}, timeout=30)
-                if st != 200: return self._json(502, {"error": "comfy prompt failed (%d): %s" % (st, data[:200].decode("utf-8", "replace"))})
-                pid = json.loads(data.decode("utf-8")).get("prompt_id")
-                if not pid: return self._json(502, {"error": "no prompt_id from comfy"})
-                t0, img_info = time.time(), None
-                while time.time() - t0 < 180:
-                    time.sleep(0.5)
-                    hst, hdata = comfy_req("GET", "/history/" + pid, timeout=15)
-                    if hst != 200: continue
-                    item = json.loads(hdata.decode("utf-8")).get(pid)
-                    if not item: continue
-                    if (item.get("status") or {}).get("status_str") == "error": return self._json(500, {"error": "comfy execution error"})
-                    for node_out in (item.get("outputs") or {}).values():
-                        imgs = node_out.get("images") or []
-                        if imgs: img_info = imgs[0]; break
-                    if img_info: break
-                if not img_info: return self._json(504, {"error": "comfy generation timeout"})
-                q = urllib.parse.urlencode({"filename": img_info["filename"], "subfolder": img_info.get("subfolder", ""), "type": img_info.get("type", "output")})
-                vst, png = comfy_req("GET", "/view?" + q, timeout=30)
-                if vst != 200 or not png: return self._json(502, {"error": "failed to fetch generated image"})
-                self.send_response(200); self.send_header("Content-Type", "image/png"); self.send_header("Content-Length", str(len(png))); self.end_headers()
+                regional = bool(_char_list(req))
+                extra = {}
+                png, err = run_comfy(build_workflow(req, regional=regional))
+                if err and regional:
+                    _log("regional failed: %s" % err[1])
+                    extra["X-Anima-Regional-Fallback"] = _hdr_safe(err[1])
+                    png, err2 = run_comfy(build_workflow(fallback_request(req), regional=False))
+                    if err2:
+                        _log("fallback failed: %s" % err2[1])
+                        err = (err2[0], "%s (regional failed: %s)" % (err2[1], err[1]))
+                    else:
+                        err = None
+                        _log("fallback plain prompt succeeded")
+                elif regional:
+                    extra["X-Anima-Regional-Applied"] = "1"
+                elif err:
+                    _log("generation failed: %s" % err[1])
+                if err:
+                    return self._json(err[0], {"error": _short(err[1], 500)})
+                self.send_response(200); self.send_header("Content-Type", "image/png"); self.send_header("Content-Length", str(len(png)))
+                for k, v in extra.items():
+                    self.send_header(k, v)
+                self.end_headers()
                 self.wfile.write(png)
         except Exception as e:
             self._json(500, {"error": str(e)[:300]})
