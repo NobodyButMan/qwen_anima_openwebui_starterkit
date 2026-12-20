@@ -126,8 +126,21 @@ def generate_anima_image(a, base_url=None):
     if not st.get("ready"):
         return {"ok": False, "anima_ready": False, "state": st.get("state"), "message": st.get("message"),
                 "error": "Anima 가 아직 준비되지 않았어요 (%s). 여기서 멈추고 사용자에게 이 상태를 알려주세요." % (st.get("message") or st.get("state"))}
+    _chars_in = [c for c in (a.get("characters") if isinstance(a.get("characters"), list) else [])
+                 if (isinstance(c, str) and c.strip()) or (isinstance(c, dict) and str(c.get("prompt") or "").strip())]
+    _pl = prompt.lower()
+    _multi = (bool(re.search(r"\b1boy\b", _pl)) and bool(re.search(r"\b1girl\b", _pl))) or bool(re.search(
+        r"\b(?:2girls?|2boys?|[2-9]\+?(?:people|others)|multiple (?:girls|boys)|couple)\b", _pl))
+    if _multi and len(_chars_in) < 2:
+        return {"ok": False, "error": "2명 이상이 나오는 장면은 characters 배열에 캐릭터별 position(left/right/center/top/bottom)과 외모(피부색·머리색·눈색·의상)를 분리해서 다시 호출해야 합니다. 평면 prompt 한 줄로 2명을 넣으면 속성이 섞입니다."}
     neg = a.get("negative_prompt")
     neg = str(neg).strip() if neg not in (None, "") else ANIMA_DEFAULT_NEG
+    _pos_all = _pl + " " + " ".join((c if isinstance(c, str) else str(c.get("prompt") or "")).lower() for c in _chars_in)
+    if not re.search(r"\b(?:4koma|2koma|comic page|manga page)\b", _pos_all):
+        _have = {t.strip().lower() for t in neg.split(",")}
+        _add = [t for t in ("split screen", "comic", "panel", "2koma", "4koma", "multiple views", "border") if t not in _have]
+        if _add:
+            neg = (neg.rstrip(", ") + ", " if neg.strip() else "") + ", ".join(_add)
     steps = _int(a, "steps", 30)
     cfg = None
     if a.get("cfg") not in (None, ""):
@@ -187,6 +200,7 @@ WEB_OPENAPI = {
             "C/UC 구분 필수: 빼고 싶은(네거티브/UC) 태그는 절대 prompt 에 넣지 말고 반드시 negative_prompt 에만 넣으세요. "
             "작가 화풍은 @작가이름 형식, 가중치는 (@작가이름:1.8~2.2) 처럼 쓰세요. "
             "여러 장을 그릴 때는 한 장씩 순서대로 호출하세요. "
+            "인원수 태그는 정확히: 2명이면 '1boy, 1girl' 처럼 실제 인원만 쓰고 '2girl, 1boy, 1girl' 처럼 중복·모순되게 쓰지 마세요. 한 장에는 포즈/체위/행동을 딱 하나만 (서로 충돌하는 포즈 2개 금지). 각 characters 항목에는 그 캐릭터의 피부색·머리색·눈색을 명시하세요 (예: green skin 오크와 함께 나오는 인간은 pale skin). NovelAI 화풍 가중치는 원본 그대로 복사하면 됩니다. 2명 이상인데 characters 가 없으면 오류가 돌아옵니다. "
             "[2명 이상 한 장면 규칙 / Multi-character rule] 한 그림에 2명 이상이 나오면 서로의 머리색·눈색·옷이 섞이지 않도록 반드시 characters 를 쓰세요. "
             "1) prompt 에는 인원수(1boy, 1girl, 2people), 화풍/작가 태그, 배경, 조명, 구도, 그리고 짧은 자연어 위치 설명('On the left, a man with black hair. On the right, a girl with silver hair.' 또는 '왼쪽에는 …, 오른쪽에는 …')만 넣으세요. 두 캐릭터의 외형 태그를 prompt 에 한꺼번에 나열하지 마세요. "
             "2) characters 에는 캐릭터마다 그 캐릭터 한 명의 외형·의상·표정·포즈만 (Danbooru 태그 + 짧은 자연어 문장) position(left/right/center/top/bottom)과 함께 넣으세요. 서버(ComfyUI)가 각 캐릭터를 화면의 해당 영역에만 적용합니다. "

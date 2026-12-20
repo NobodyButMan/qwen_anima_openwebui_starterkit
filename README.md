@@ -59,6 +59,11 @@ MIT (LICENSE 참고). 모델 파일은 각 Hugging Face 저장소의 라이선�
 
 ## 업데이트 내역
 
+- **2026-12-20 (2)** — 2명 장면 가드 + 두 컷(분할 화면) 방지
+  - `gentools.py`: `prompt` 에 2명 이상 인원 태그(1boy+1girl, 2girls, 2boys, 2people, multiple girls/boys, couple 등)가 있는데 `characters` 가 2개 미만이면 이미지를 만들지 않고 오류를 돌려줘서 `characters` 로 나눠 다시 호출하게 합니다.
+  - `gentools.py`: 네거티브에 split screen, comic, panel, 2koma, 4koma, multiple views, border 를 자동으로 추가합니다 (긍정 프롬프트가 4koma, 2koma, comic page, manga page 를 직접 요청한 경우는 제외).
+  - `gentools.py`: 도구 설명에 인원수 태그는 정확히(1boy, 1girl / 2girl, 1boy, 1girl 금지), 한 장에 포즈/행동 하나만, 캐릭터마다 피부색·머리색·눈색 명시를 추가했습니다.
+
 - **2026-12-20** — Anima 로 2명 이상 그릴 때 캐릭터끼리 머리색·눈색·옷이 섞이는 문제 방지
   - `onstart_anima.sh`: Anima API 에 `characters`(캐릭터별 `prompt` + `position`: left/right/center/top/bottom)가 오면 ComfyUI 에서 캐릭터마다 `ConditioningSetAreaPercentage` + `ConditioningCombine` 으로 화면 영역을 나눠 적용합니다. `characters` 가 없으면 기존과 똑같이 동작합니다.
   - `gentools.py`: `generate_anima_image` 에 `characters`(`[{position, prompt}]`) 파라미터를 추가하고, 2명 이상이면 `prompt` 에는 짧은 자연어 위치 설명(`On the left, ... On the right, ...`)만, 캐릭터별 외형·의상은 `characters` 에 나눠 넣도록 규칙을 넣었습니다.
